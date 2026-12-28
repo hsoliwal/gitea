@@ -23,13 +23,13 @@ import (
 
 // ASTTransformer is a default transformer of the goldmark tree.
 type ASTTransformer struct {
-	renderInternal *internal.RenderInternal
+	internalVar    *internal.RenderVarMutable[internal.RenderInternal]
 	attentionTypes container.Set[string]
 }
 
-func NewASTTransformer(renderInternal *internal.RenderInternal) *ASTTransformer {
+func NewASTTransformer(internalVar *internal.RenderVarMutable[internal.RenderInternal]) *ASTTransformer {
 	return &ASTTransformer{
-		renderInternal: renderInternal,
+		internalVar:    internalVar,
 		attentionTypes: container.SetOf("note", "tip", "important", "warning", "caution"),
 	}
 }
@@ -46,13 +46,11 @@ func (g *ASTTransformer) Transform(node *ast.Document, reader text.Reader, pc pa
 	ctx := pc.Get(renderContextKey).(*markup.RenderContext) //nolint:forcetypeassert // the renderer always seeds this key before parsing
 	rc := pc.Get(renderConfigKey).(*RenderConfig)           //nolint:forcetypeassert // the renderer always seeds this key before parsing
 
-	tocMode := ""
 	if rc.yamlNode != nil {
 		metaNode := rc.toMetaNode(g)
 		if metaNode != nil {
 			node.InsertBefore(node, firstChild, metaNode)
 		}
-		tocMode = rc.TOC
 	}
 	if ctx.RenderOptions.FeedExcerpt {
 		filterFeedExcerpt(node)
@@ -67,7 +65,7 @@ func (g *ASTTransformer) Transform(node *ast.Document, reader text.Reader, pc pa
 		case *ast.Paragraph:
 			g.applyElementDir(v)
 		case *ast.List:
-			g.transformList(ctx, v, rc)
+			g.transformList(v)
 		case *ast.Text:
 			if v.SoftLineBreak() && !v.HardLineBreak() {
 				newLineHardBreak := ctx.RenderOptions.Metas["markdownNewLineHardBreak"] == "true"
@@ -76,22 +74,23 @@ func (g *ASTTransformer) Transform(node *ast.Document, reader text.Reader, pc pa
 		case *ast.CodeSpan:
 			g.transformCodeSpan(ctx, v, reader)
 		case *ast.FencedCodeBlock:
+			transformCodeSuggestion(ctx, v, reader.Source())
 			g.transformFencedCodeblock(v, reader)
 		case *ast.Blockquote:
 			return g.transformBlockquote(v, reader)
+		case *east.TaskCheckBox:
+			setTaskPosition(v, v.Pos(), rc)
+		case *ast.HTMLBlock:
+			transformHTMLBlockTasks(v, reader.Source(), rc)
 		}
 		return ast.WalkContinue, nil
 	})
 
-	if ctx.RenderOptions.EnableHeadingIDGeneration {
-		showTocInMain := tocMode == "true" /* old behavior, in main view */ || tocMode == "main"
-		showTocInSidebar := !showTocInMain && tocMode != "false" // not hidden, not main, then show it in sidebar
-		switch {
-		case showTocInMain:
-			ctx.TocShowInSection = markup.TocShowInMain
-		case showTocInSidebar:
-			ctx.TocShowInSection = markup.TocShowInSidebar
-		}
+	switch rc.TOC {
+	case "main", "true":
+		ctx.TocShowInSection = markup.TocShowInMain
+	case "false":
+		ctx.TocShowInSection = markup.TocHidden
 	}
 
 	if rc.Lang != "" {
@@ -119,10 +118,10 @@ func filterFeedExcerpt(parent ast.Node) {
 }
 
 // NewHTMLRenderer creates a HTMLRenderer to render in the gitea form.
-func NewHTMLRenderer(renderInternal *internal.RenderInternal, opts ...html.Option) renderer.NodeRenderer {
+func NewHTMLRenderer(internalVar *internal.RenderVarMutable[internal.RenderInternal], opts ...html.Option) renderer.NodeRenderer {
 	r := &HTMLRenderer{
-		renderInternal: renderInternal,
-		Config:         html.NewConfig(),
+		internalVar: internalVar,
+		Config:      html.NewConfig(),
 	}
 	for _, opt := range opts {
 		opt.SetHTMLOption(&r.Config)
@@ -134,7 +133,7 @@ func NewHTMLRenderer(renderInternal *internal.RenderInternal, opts ...html.Optio
 // renders gitea specific features.
 type HTMLRenderer struct {
 	html.Config
-	renderInternal *internal.RenderInternal
+	internalVar *internal.RenderVarMutable[internal.RenderInternal]
 }
 
 // RegisterFuncs implements renderer.NodeRenderer.RegisterFuncs.
@@ -151,13 +150,16 @@ func (r *HTMLRenderer) RegisterFuncs(reg renderer.NodeRendererFuncRegisterer) {
 }
 
 func (r *HTMLRenderer) renderCodeBlock(w util.BufWriter, source []byte, n ast.Node, entering bool) (ast.WalkStatus, error) {
+	if n.HasChildren() { // a rendered code suggestion
+		return ast.WalkContinue, nil
+	}
 	if entering {
 		var language string
 		if fenced, ok := n.(*ast.FencedCodeBlock); ok {
 			language = string(fenced.Language(source))
 		}
 		preAttrs, codeAttrs := highlight.CodeBlockAttributes(language)
-		err := r.renderInternal.FormatWithSafeAttrsf(w, `<div class="code-block-container code-overflow-scroll"><pre %s><code %s>`, preAttrs, codeAttrs)
+		err := r.internalVar.Value.FormatWithSafeAttrsf(w, `<div class="code-block-container code-overflow-scroll"><pre %s><code %s>`, preAttrs, codeAttrs)
 		if err != nil {
 			return ast.WalkStop, err
 		}
@@ -238,7 +240,7 @@ func (r *HTMLRenderer) renderRawHTML(w util.BufWriter, source []byte, node ast.N
 		return ast.WalkContinue, nil
 	}
 	n := node.(*RawHTML) //nolint:forcetypeassert // registered for KindRawHTML only
-	_, err := w.WriteString(string(r.renderInternal.ProtectSafeAttrs(n.rawHTML)))
+	_, err := w.WriteString(string(r.internalVar.Value.ProtectSafeAttrs(n.rawHTML)))
 	if err != nil {
 		return ast.WalkStop, err
 	}

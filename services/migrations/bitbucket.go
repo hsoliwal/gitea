@@ -149,7 +149,7 @@ type BitbucketDownloader struct {
 func NewBitbucketDownloader(apiBaseURL, workspace, repoSlug, token string) *BitbucketDownloader {
 	return &BitbucketDownloader{
 		// Bitbucket Cloud answers 429 without Retry-After and refills its limits over a rolling hour
-		client:     &http.Client{Transport: authTransport(retryAfterTransport{RoundTripper: getMigrationTransport(), backoff: time.Minute}, apiBaseURL, util.Iif(token != "", "Bearer "+token, ""))},
+		client:     &http.Client{Transport: limitJSON(authTransport(retryAfterTransport{RoundTripper: getMigrationTransport(), backoff: time.Minute}, apiBaseURL, util.Iif(token != "", "Bearer "+token, "")))},
 		apiRepoURL: apiBaseURL + "/repositories/" + url.PathEscape(workspace) + "/" + url.PathEscape(repoSlug),
 		workspace:  workspace,
 		repoSlug:   repoSlug,
